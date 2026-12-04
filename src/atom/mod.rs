@@ -626,10 +626,95 @@ impl Default for WriteConfig {
     }
 }
 
-#[derive(Debug)]
-struct MovedData {
-    new_pos: u64,
-    data: Vec<u8>,
+const RELOCATION_BUFFER_SIZE: usize = 64 * 1024;
+
+fn relocate_range(
+    file: &mut impl StorageFile,
+    old_pos: u64,
+    len: u64,
+    shift: i64,
+    buffer: &mut Option<Vec<u8>>,
+) -> crate::Result<()> {
+    debug_assert!(len > 0);
+    debug_assert_ne!(shift, 0);
+
+    let buffer = buffer.get_or_insert_with(|| vec![0; RELOCATION_BUFFER_SIZE]);
+    let buffer_len = buffer.len() as u64;
+
+    if shift > 0 {
+        // A right shift can overwrite later source bytes, so copy from the end.
+        let mut remaining = len;
+        while remaining > 0 {
+            let chunk_len = remaining.min(buffer_len) as usize;
+            let source_pos = old_pos + remaining - chunk_len as u64;
+            file.seek(SeekFrom::Start(source_pos))?;
+            file.read_exact(&mut buffer[..chunk_len])?;
+            file.seek(SeekFrom::Start((source_pos as i64 + shift) as u64))?;
+            file.write_all(&buffer[..chunk_len])?;
+            remaining -= chunk_len as u64;
+        }
+    } else {
+        // A left shift can overwrite earlier source bytes, so copy from the start.
+        let mut offset = 0;
+        while offset < len {
+            let chunk_len = (len - offset).min(buffer_len) as usize;
+            let source_pos = old_pos + offset;
+            file.seek(SeekFrom::Start(source_pos))?;
+            file.read_exact(&mut buffer[..chunk_len])?;
+            file.seek(SeekFrom::Start((source_pos as i64 + shift) as u64))?;
+            file.write_all(&buffer[..chunk_len])?;
+            offset += chunk_len as u64;
+        }
+    }
+
+    Ok(())
+}
+
+fn relocate_data(
+    file: &mut impl StorageFile,
+    changes: &[Change<'_>],
+    old_file_len: u64,
+) -> crate::Result<i64> {
+    let len_diff = changes.iter().fold(0_i64, |sum, change| sum + change.len_diff());
+    let new_file_len = (old_file_len as i64 + len_diff) as u64;
+
+    if len_diff > 0 {
+        file.set_len(new_file_len)?;
+    }
+
+    let mut buffer = None;
+
+    // Each retained gap stays in file order and maps to a disjoint output gap.
+    // Right-shifted gaps can overwrite later sources; left-shifted gaps can
+    // overwrite earlier sources. Opposite shifts cannot overlap those sources,
+    // because the output gaps remain ordered around the intervening changes.
+    let mut current_shift = len_diff;
+    for (idx, change) in changes.iter().enumerate().rev() {
+        let data_pos = change.old_end();
+        let data_end = changes.get(idx + 1).map_or(old_file_len, Change::old_pos);
+
+        if current_shift > 0 && data_end > data_pos {
+            relocate_range(file, data_pos, data_end - data_pos, current_shift, &mut buffer)?;
+        }
+        current_shift -= change.len_diff();
+    }
+
+    current_shift = 0;
+    for (idx, change) in changes.iter().enumerate() {
+        current_shift += change.len_diff();
+        let data_pos = change.old_end();
+        let data_end = changes.get(idx + 1).map_or(old_file_len, Change::old_pos);
+
+        if current_shift < 0 && data_end > data_pos {
+            relocate_range(file, data_pos, data_end - data_pos, current_shift, &mut buffer)?;
+        }
+    }
+
+    if len_diff < 0 {
+        file.set_len(new_file_len)?;
+    }
+
+    Ok(len_diff)
 }
 
 /// A trait representing a file-like reader/writer.
@@ -783,47 +868,15 @@ pub(crate) fn write_tag(
         })
     });
 
-    // read moved data
     let old_file_len = reader.seek(SeekFrom::End(0))?;
-    let mut moved_data = Vec::new();
-    let len_diff = {
-        let mut current_shift: i64 = 0;
-        let mut changes_iter = changes.iter().peekable();
-
-        while let Some(change) = changes_iter.next() {
-            current_shift += change.len_diff();
-
-            let data_pos = change.old_end();
-            let data_end = changes_iter.peek().map_or(old_file_len, |next| next.old_pos());
-            let data_len = data_end - data_pos;
-
-            if data_len > 0 && current_shift != 0 {
-                let new_pos = (data_pos as i64 + current_shift) as u64;
-                let mut data = vec![0; data_len as usize];
-                reader.seek(SeekFrom::Start(data_pos))?;
-                reader.read_exact(&mut data)?;
-
-                moved_data.push(MovedData { new_pos, data });
-            }
-        }
-        current_shift
-    };
 
     // no more reading from here on
     drop(reader);
 
-    // adjust the file length
-    let new_file_len = (old_file_len as i64 + len_diff) as u64;
-    file.set_len(new_file_len)?;
+    // Move retained file data before writing replacement atom contents.
+    relocate_data(file, &changes, old_file_len)?;
 
     let writer = &mut BufWriter::new(file);
-
-    // write moved data
-    for d in moved_data {
-        writer.seek(SeekFrom::Start(d.new_pos))?;
-        writer.write_all(&d.data)?;
-    }
-
     // write changes
     let append_idx = changes.iter().position(|c| matches!(c, Change::AppendMdat(..)));
     let end = append_idx.unwrap_or(changes.len());
@@ -1192,4 +1245,60 @@ fn remove_chapter_media_data<T: ChunkOffsetInt>(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod relocation_tests {
+    use super::*;
+
+    fn sample_data(len: usize) -> Vec<u8> {
+        (0..len).map(|idx| (idx.wrapping_mul(37) % 251) as u8).collect()
+    }
+
+    #[test]
+    fn relocates_multichunk_ranges_across_mixed_shifts_and_grows() {
+        let buffer_size = RELOCATION_BUFFER_SIZE;
+        let old_file_len = buffer_size * 4 + 100;
+        let original = sample_data(old_file_len);
+        let mut file = Cursor::new(original.clone());
+
+        let first_insert_pos = 16;
+        let remove_pos = buffer_size * 2 + 10;
+        let remove_len = 19;
+        let last_insert_pos = buffer_size * 3 + 30;
+        let changes = [
+            Change::AppendMdat(first_insert_pos as u64, vec![0; 7]),
+            Change::RemoveMdat(remove_pos as u64, remove_len as u64),
+            Change::AppendMdat(last_insert_pos as u64, vec![0; 25]),
+        ];
+
+        assert_eq!(relocate_data(&mut file, &changes, old_file_len as u64).unwrap(), 13);
+
+        let relocated = file.get_ref();
+        assert_eq!(relocated.len(), old_file_len + 13);
+        assert_eq!(&relocated[..first_insert_pos], &original[..first_insert_pos]);
+        assert_eq!(
+            &relocated[first_insert_pos + 7..remove_pos + 7],
+            &original[first_insert_pos..remove_pos],
+        );
+        assert_eq!(
+            &relocated[remove_pos + 7..last_insert_pos - 12],
+            &original[remove_pos + remove_len..last_insert_pos],
+        );
+        assert_eq!(&relocated[last_insert_pos + 13..], &original[last_insert_pos..],);
+    }
+
+    #[test]
+    fn relocates_tail_before_truncating() {
+        let original = sample_data(RELOCATION_BUFFER_SIZE + 32);
+        let old_file_len = original.len() as u64;
+        let mut file = Cursor::new(original.clone());
+        let changes = [Change::RemoveMdat(3, 7)];
+
+        assert_eq!(relocate_data(&mut file, &changes, old_file_len).unwrap(), -7);
+
+        assert_eq!(file.get_ref().len(), original.len() - 7);
+        assert_eq!(&file.get_ref()[..3], &original[..3]);
+        assert_eq!(&file.get_ref()[3..], &original[10..]);
+    }
 }
